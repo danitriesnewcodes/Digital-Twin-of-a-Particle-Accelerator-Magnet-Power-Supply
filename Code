@@ -1,0 +1,682 @@
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from pathlib import Path
+from sklearn.metrics import (
+    classification_report,
+    ConfusionMatrixDisplay
+)
+
+# ==========================================================
+# DIGITAL TWIN OF A PARTICLE ACCELERATOR MAGNET POWER SUPPLY
+# ==========================================================
+
+# 1. SIMULATION PARAMETERS
+
+DT = 0.01
+DURATION = 180.0
+
+# 2. ELECTRICAL PARAMETERS
+
+R0 = 0.2
+L = 0.5
+ALPHA = 0.00393
+
+# 3. THERMAL PARAMETERS
+
+TA = 25.0
+CTH = 5000.0
+RTH = 0.1
+
+# 4. PI CONTROLLER PARAMETERS
+
+KP = 5.0
+KI = 2.0
+VMAX = 150.0
+
+# Illustrative magnetic field constant (Tesla/Ampere)
+
+FIELD_CONSTANT = 0.01
+
+# 5. FAULT CLASSIFICATION LABELS
+
+LABELS = [
+    "Normal",
+    "Resistance degradation",
+    "Voltage disturbance",
+    "Cooling failure",
+    "Current sensor bias"
+]
+
+
+# ==========================================================
+# 6. MAIN SIMULATION FUNCTION
+# ==========================================================
+
+def main():
+
+    out = Path("magnet_twin_results_v2")
+    out.mkdir(exist_ok=True)
+
+    rng = np.random.default_rng(42)
+
+    # Physical magnet states
+
+    i = 0.0
+    temp = TA
+
+    # Digital twin states
+
+    ihat = 0.0
+    that = TA
+
+    # Kalman filter covariance
+
+    p = 0.01
+
+    # Controller integral
+
+    integral = 0.0
+
+    # Previous measurements
+
+    prev_i = 0.0
+    prev_t = TA
+    prev_v = 0.0
+
+    # Filtered residuals
+
+    ri_f = 0.0
+    rv_f = 0.0
+    rr_f = 0.0
+    rt_f = 0.0
+
+    rows = []
+
+    print("Starting Digital Twin Simulation...")
+
+    # ======================================================
+    # 7. SIMULATION LOOP
+    # ======================================================
+
+    for t in np.arange(0, DURATION, DT):
+
+        # Reference current ramp
+
+        ref = min(100.0, 10 * t)
+
+        fault = "Normal"
+
+        rf = 1.0
+        sf = 1.0
+        cf = 1.0
+        bias = 0.0
+
+        # ==================================================
+        # 8. FAULT INJECTION
+        # ==================================================
+
+        # Resistance degradation
+
+        if 30 <= t < 50:
+
+            fault = LABELS[1]
+            rf = 1.5
+
+        # Voltage disturbance
+
+        elif 65 <= t < 85:
+
+            fault = LABELS[2]
+            sf = 0.6
+
+        # Cooling failure
+
+        elif 100 <= t < 120:
+
+            fault = LABELS[3]
+            cf = 0.05
+
+        # Current sensor bias
+
+        elif 135 <= t < 155:
+
+            fault = LABELS[4]
+            bias = 8.0
+
+        # ==================================================
+        # 9. TEMPERATURE-DEPENDENT RESISTANCE
+        # ==================================================
+
+        r = (
+            R0
+            * (1 + ALPHA * (temp - TA))
+            * rf
+        )
+
+        # ==================================================
+        # 10. SENSOR MEASUREMENT SIMULATION
+        # ==================================================
+
+        measured = (
+            i + bias + rng.normal(0, 0.05)
+        )
+
+        # Independent redundant current sensor
+
+        backup = i + rng.normal(0, 0.05)
+
+        # Temperature sensor
+
+        tm = temp + rng.normal(0, 0.03)
+
+        # ==================================================
+        # 11. PI CURRENT CONTROLLER
+        # ==================================================
+
+        error = ref - measured
+
+        candidate = integral + error * DT
+
+        raw = KP * error + KI * candidate
+
+        # Anti-windup protection
+
+        if (
+            abs(raw) <= VMAX
+            or (raw > VMAX and error < 0)
+            or (raw < -VMAX and error > 0)
+        ):
+
+            integral = candidate
+
+        command = float(
+            np.clip(
+                KP * error + KI * integral,
+                -VMAX,
+                VMAX
+            )
+        )
+
+        # ==================================================
+        # 12. POWER CONVERTER MODEL
+        # ==================================================
+
+        voltage = command * sf
+
+        vm = voltage + rng.normal(0, 0.03)
+
+        # Nominal magnet resistance
+
+        rn = R0 * (1 + ALPHA * (tm - TA))
+
+        # ==================================================
+        # 13. DIGITAL TWIN RESIDUAL ANALYSIS
+        # ==================================================
+
+        # Current sensor residual
+
+        ri = measured - backup
+
+        # Converter voltage residual
+
+        rv = vm - command
+
+        # Electrical model residual
+
+        if t == 0:
+
+            rr = 0.0
+
+        else:
+
+            rr = (
+                prev_v
+                - rn * prev_i
+                - L * (backup - prev_i) / DT
+            )
+
+        # Thermal energy balance residual
+
+        if t == 0:
+
+            rt = 0.0
+
+        else:
+
+            rt = (
+                CTH * (tm - prev_t) / DT
+                - (
+                    prev_i**2 * rn
+                    - (prev_t - TA) / RTH
+                )
+            )
+
+        # ==================================================
+        # 14. RESIDUAL FILTERING
+        # ==================================================
+
+        a = DT / (0.8 + DT)
+
+        ri_f += a * (ri - ri_f)
+        rv_f += a * (rv - rv_f)
+        rr_f += a * (rr - rr_f)
+        rt_f += a * (rt - rt_f)
+
+        # ==================================================
+        # 15. ADAPTIVE FAULT THRESHOLDS
+        # ==================================================
+
+        rlimit = max(
+            2.0,
+            0.025 * abs(backup)
+        )
+
+        tlimit = max(
+            150.0,
+            0.25 * max(
+                0.0,
+                (tm - TA) / RTH
+            )
+        )
+
+        # ==================================================
+        # 16. AUTOMATIC FAULT CLASSIFICATION
+        # ==================================================
+
+        predicted = "Normal"
+
+        if abs(ri_f) > 1.0:
+
+            predicted = LABELS[4]
+
+        elif abs(rv_f) > 1.0:
+
+            predicted = LABELS[2]
+
+        elif abs(rr_f) > rlimit:
+
+            predicted = LABELS[1]
+
+        elif rt_f > tlimit:
+
+            predicted = LABELS[3]
+
+        # ==================================================
+        # 17. KALMAN FILTER STATE ESTIMATION
+        # ==================================================
+
+        innovation = backup - ihat
+
+        measurement_variance = 0.05**2
+
+        gain = p / (
+            p + measurement_variance
+        )
+
+        estimate = ihat + gain * innovation
+
+        p = (1 - gain) * p
+
+        # ==================================================
+        # 18. MAGNETIC FIELD ESTIMATION
+        # ==================================================
+
+        magnetic_field = (
+            FIELD_CONSTANT * estimate
+        )
+
+        # ==================================================
+        # 19. SAFETY MONITORING
+        # ==================================================
+
+        alarm = (
+            predicted != "Normal"
+            or abs(backup) > 110
+            or tm > 80
+        )
+
+        # ==================================================
+        # 20. STORE TELEMETRY
+        # ==================================================
+
+        rows.append([
+
+            t,
+            ref,
+            measured,
+            backup,
+            estimate,
+            ihat,
+            command,
+            vm,
+            tm,
+            that,
+            magnetic_field,
+            ri_f,
+            rv_f,
+            rr_f,
+            rt_f,
+            rlimit,
+            tlimit,
+            fault,
+            predicted,
+            alarm
+
+        ])
+
+        # ==================================================
+        # 21. DIGITAL TWIN ELECTRICAL MODEL
+        # ==================================================
+
+        ihat = estimate + DT * (
+            vm - rn * estimate
+        ) / L
+
+        # Kalman covariance prediction
+
+        p = (
+            (1 - DT * rn / L)**2 * p
+            + 0.0025
+        )
+
+        # ==================================================
+        # 22. DIGITAL TWIN THERMAL MODEL
+        # ==================================================
+
+        twin_heating = estimate**2 * rn
+
+        twin_cooling = (that - TA) / RTH
+
+        that += DT * (
+            twin_heating - twin_cooling
+        ) / CTH
+
+        # Synchronization during healthy operation
+
+        if predicted == "Normal":
+
+            that += DT * 0.5 * (tm - that)
+
+        # Update previous measurements
+
+        prev_i = backup
+        prev_t = tm
+        prev_v = vm
+
+        # ==================================================
+        # 23. PHYSICAL MAGNET THERMAL MODEL
+        # ==================================================
+
+        heating = i**2 * r
+
+        cooling = (
+            cf * (temp - TA) / RTH
+        )
+
+        temp += DT * (
+            heating - cooling
+        ) / CTH
+
+        # ==================================================
+        # 24. PHYSICAL MAGNET ELECTRICAL MODEL
+        # ==================================================
+
+        di_dt = (
+            voltage - r * i
+        ) / L
+
+        i += DT * di_dt
+
+    # ======================================================
+    # 25. GENERATE TELEMETRY DATASET
+    # ======================================================
+
+    columns = [
+
+        "time_s",
+        "reference_A",
+        "measured_A",
+        "backup_A",
+        "estimated_A",
+        "predicted_A",
+        "command_V",
+        "voltage_V",
+        "temperature_C",
+        "twin_temperature_C",
+        "field_T",
+        "sensor_residual_A",
+        "voltage_residual_V",
+        "electrical_residual_V",
+        "thermal_residual_W",
+        "electrical_threshold_V",
+        "thermal_threshold_W",
+        "actual_fault",
+        "predicted_fault",
+        "alarm"
+
+    ]
+
+    df = pd.DataFrame(
+        rows,
+        columns=columns
+    )
+
+    df.to_csv(
+        out / "telemetry.csv",
+        index=False
+    )
+
+    # ======================================================
+    # 26. CLASSIFICATION PERFORMANCE
+    # ======================================================
+
+    report = classification_report(
+
+        df.actual_fault,
+        df.predicted_fault,
+        labels=LABELS,
+        zero_division=0
+
+    )
+
+    binary = classification_report(
+
+        df.actual_fault != "Normal",
+        df.predicted_fault != "Normal",
+        zero_division=0
+
+    )
+
+    # ======================================================
+    # 27. ROOT MEAN SQUARE ERROR
+    # ======================================================
+
+    rmse = np.sqrt(
+
+        np.mean(
+            (
+                df.backup_A
+                - df.estimated_A
+            )**2
+        )
+
+    )
+
+    tracking = np.sqrt(
+
+        np.mean(
+            (
+                df.reference_A
+                - df.backup_A
+            )**2
+        )
+
+    )
+
+    report += (
+        "\nBinary detection:\n"
+        + binary
+        + f"\nEstimation RMSE: {rmse:.4f} A\n"
+        + f"Tracking RMSE: {tracking:.4f} A\n"
+    )
+
+    print("\n====================================")
+    print("DIGITAL TWIN PERFORMANCE REPORT")
+    print("====================================\n")
+
+    print(report)
+
+    (out / "report.txt").write_text(
+        report,
+        encoding="utf-8"
+    )
+
+    # ======================================================
+    # 28. GRAPHICAL MONITORING DASHBOARD
+    # ======================================================
+
+    plots = [
+
+        (
+            "Current (A)",
+            [
+                "reference_A",
+                "backup_A",
+                "estimated_A"
+            ]
+        ),
+
+        (
+            "Voltage (V)",
+            [
+                "command_V",
+                "voltage_V"
+            ]
+        ),
+
+        (
+            "Temperature (C)",
+            [
+                "temperature_C",
+                "twin_temperature_C"
+            ]
+        ),
+
+        (
+            "Magnetic field (T)",
+            ["field_T"]
+        ),
+
+        (
+            "Electrical residual (V)",
+            [
+                "electrical_residual_V",
+                "electrical_threshold_V"
+            ]
+        ),
+
+        (
+            "Thermal residual (W)",
+            [
+                "thermal_residual_W",
+                "thermal_threshold_W"
+            ]
+        ),
+
+        (
+            "Sensor residual (A)",
+            ["sensor_residual_A"]
+        ),
+
+        (
+            "Alarm",
+            ["alarm"]
+        )
+
+    ]
+
+    fig, axes = plt.subplots(
+        4,
+        2,
+        figsize=(15, 12)
+    )
+
+    for ax, (label, keys) in zip(
+        axes.flat,
+        plots
+    ):
+
+        for key in keys:
+
+            ax.plot(
+                df.time_s,
+                df[key].astype(float),
+                label=key
+            )
+
+        ax.set(
+            xlabel="Time (s)",
+            ylabel=label
+        )
+
+        ax.legend(fontsize=8)
+
+        ax.grid(alpha=0.3)
+
+    fig.tight_layout()
+
+    fig.savefig(
+        out / "dashboard.png",
+        dpi=150
+    )
+
+    plt.close(fig)
+
+    # ======================================================
+    # 29. CONFUSION MATRIX
+    # ======================================================
+
+    ConfusionMatrixDisplay.from_predictions(
+
+        df.actual_fault,
+        df.predicted_fault,
+        labels=LABELS,
+        xticks_rotation=45
+
+    )
+
+    plt.tight_layout()
+
+    plt.savefig(
+        out / "confusion_matrix.png",
+        dpi=150
+    )
+
+    plt.close()
+
+    # ======================================================
+    # 30. SIMULATION COMPLETION
+    # ======================================================
+
+    print("\nSimulation completed successfully.")
+
+    print(
+        "Total samples:",
+        len(df)
+    )
+
+    print(
+        "Results saved in:",
+        out.resolve()
+    )
+
+
+# ==========================================================
+# PROGRAM ENTRY POINT
+# ==========================================================
+
+if __name__ == "__main__":
+
+    main()
